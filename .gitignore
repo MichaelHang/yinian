@@ -44,3 +44,6 @@ analysis/
 
 DEPLOY_STEPS.md
 DESIGN.md
+
+# ── 运行时数据（若恢复留言功能，勿提交访客留言）──
+feedback.jsonl

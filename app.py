@@ -19,6 +19,8 @@
 import argparse
 import json
 import os
+import sqlite3
+import time
 from contextlib import asynccontextmanager
 
 import numpy as np
@@ -168,14 +170,42 @@ def test_llm(cfg: LLMConfig):
         return {"ok": False, "error": f"{type(e).__name__}: {e}"}
 
 
+@app.get("/api/random")
+def random_poem(n: int = Query(0, ge=0, le=100000)):
+    """随缘一首：名气前 500 内按日期种子取诗（同一天同一首，n 翻下一首）"""
+    con = sqlite3.connect(_state["args"].db)
+    try:
+        rows = con.execute(
+            "SELECT p.title, p.content, a.name, d.name, t.name FROM poems_zh_hans p "
+            "LEFT JOIN authors_zh_hans a ON a.id = p.author_id "
+            "LEFT JOIN dynasties_zh_hans d ON d.id = p.dynasty_id "
+            "LEFT JOIN poetry_types_zh_hans t ON t.id = p.type_id "
+            "WHERE p.fame > 0 ORDER BY p.fame DESC, p.id ASC LIMIT 500").fetchall()
+    finally:
+        con.close()
+    if not rows:
+        raise HTTPException(404, "库为空")
+    ds = time.strftime("%Y-%m-%d", time.gmtime(time.time() + 8 * 3600))  # 东八区日期作种子
+    h = 5381
+    for c in ds:
+        h = (h * 33 + ord(c)) & 0xFFFFFFFF
+    title, content, author, dynasty, ptype = rows[(h + n) % len(rows)]
+    return {"results": [{"title": title, "author": author or "", "dynasty": dynasty or "",
+                         "ptype": ptype or "", "lines": parse_lines(content), "score": 0}]}
+
+
 @app.get("/api/search")
 def api_search(q: str = Query(min_length=1, max_length=200),
                top: int = Query(8, ge=1, le=20),
                ai: bool = False):  # V1：原句直搜；V2 上读心时改回 True
     text, rewritten, ai_error = q, None, None
     if ai:
-        llm = _effective_llm()
-        if not llm:
+        # 读心门控：纯名词/时令查询（客观词构成）与引句命中（原文已在诗中）
+        # 均无情绪可读，直接检索
+        fts_hit = bool(engine.fts_quote_ids(_state["args"].db, q))
+        if engine.is_objective_query(q) or fts_hit:
+            pass
+        elif (llm := _effective_llm()) is None:
             ai_error = "尚未配置大模型：点页面上的「⚙ 设置」填入 API，或本机运行 Ollama"
         else:
             try:
@@ -208,7 +238,9 @@ def api_search(q: str = Query(min_length=1, max_length=200),
                                         prefix + text, embed_cfg=ecfg)
 
     qboost = engine.quote_boost_for(
-        _state["metas"], engine.fts_quote_ids(_state["args"].db, q))
+        _state["metas"],
+        engine.fts_quote_ids(_state["args"].db, q)
+        | engine.title_match_ids(_state["args"].db, q))
     candidates = engine.semantic_top(_state["vectors"], _state["metas"], vec, top,
                                      _state.get("chunk_tiers"),
                                      _state["args"].tier_weight, qboost)

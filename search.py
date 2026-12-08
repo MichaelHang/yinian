@@ -101,6 +101,11 @@ REWRITE_PROMPT = (
     "1. 概括核心情感（如：失意、落寞、怀才不遇、羁旅孤寂）；\n"
     "2. 点出古典诗词中表达这种心境的典型意象（如：秋风、孤灯、寒江、白发、浊酒）；\n"
     "3. 最后用一段30~60字的古典意境描述收尾，不要出现任何现代词汇。\n"
+    "注意：若用户提到节气、时令或节日（如立冬、中秋、岁暮），"
+    "须保留时间词本身，并同时写出该时令的典型物候意象（正反两面都要："
+    "如立冬既有朔风寒霜，也有傲霜之菊、橙黄橘绿、小阳春），"
+    "不要把时令单一化为悲秋伤冬；"
+    "若用户只提到时令而未表达个人情绪，则以物候意象为主，不要代拟愁绪；\n"
     "只输出这段检索文本，不要解释。\n"
     "用户输入：{q}"
 )
@@ -173,11 +178,17 @@ def api_rewrite(query, base_url, api_key, model, attempts=3):
             break
         except Exception as e:
             last_err = e
-            if i + 1 < attempts:
-                time.sleep(1)
+            if i + 1 >= attempts:
+                break
+            # 免费档限流按分钟窗口计，立刻重试必然再撞；退避到下一窗口
+            time.sleep(20 if "429" in str(e) else 1)
     if data is None:
         raise last_err
-    text = data["choices"][0]["message"]["content"].strip()
+    msg = data["choices"][0]["message"]
+    # sensenova 思考型把思考段放 reasoning 字段，content 可能缺失；逐级兜底
+    text = (msg.get("content") or msg.get("reasoning_content") or msg.get("reasoning") or "").strip()
+    if not text:
+        raise ValueError("模型未返回正文（finish_reason=%s）" % data["choices"][0].get("finish_reason"))
     # 兼容 qwen3 / deepseek-r1 等思考型模型：去掉思考段
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()
     print(f"\n[LLM 改写 → {model}]\n{text}\n")
@@ -270,6 +281,75 @@ def fts_quote_ids(db_path, query, min_len=4):
     return ids
 
 
+# 读心门控（客观词判定）：查询整体由节气/节日/季节/时间/物象词构成时
+# 无情绪可读，直接检索；其余一律读心。客观词表是封闭集合，情绪词不可枚举。
+# 注意与 Worker 端 index.js 的 OBJECTIVE_TERMS / isObjectiveQuery 保持同步。
+OBJECTIVE_TERMS = (
+    # 二十四节气
+    '立春', '雨水', '惊蛰', '春分', '清明', '谷雨', '立夏', '小满', '芒种',
+    '夏至', '小暑', '大暑', '立秋', '处暑', '白露', '秋分', '寒露', '霜降',
+    '立冬', '小雪', '大雪', '冬至', '小寒', '大寒',
+    # 节日
+    '春节', '除夕', '过年', '元宵', '端午', '七夕', '中秋', '重阳', '腊八', '元旦',
+    '新年', '岁暮', '岁末', '岁首', '残冬',
+    # 季节与其阶段
+    '春', '夏', '秋', '冬', '春天', '夏天', '秋天', '冬天', '春日', '夏日',
+    '秋日', '冬日', '初春', '仲春', '暮春', '初夏', '盛夏', '深秋', '晚秋',
+    '初冬', '隆冬', '寒冬', '阳春',
+    # 月份与时间
+    '正月', '腊月', '三月', '五月', '七月', '九月', '十月', '十一月', '十二月',
+    '今日', '今天', '今晨', '今夜', '今朝', '昨夜', '昨天', '明日', '明朝',
+    '清晨', '黄昏', '傍晚', '午夜', '深夜', '拂晓', '黎明',
+    # 天象物象与其动作
+    '月', '月夜', '明月', '月光', '月色', '雪', '下雪', '初雪', '瑞雪', '落雪',
+    '雪景', '雨', '下雨', '风', '起风', '刮风', '霜', '露', '雷', '虹', '云',
+    '星', '星空', '梅', '梅花', '腊梅', '兰', '兰花', '竹', '菊',
+    '菊花', '柳', '柳絮', '松', '荷', '荷花', '莲', '莲花', '桃花', '梨花',
+    '杏花', '桂花', '枫', '枫叶', '梧桐', '落叶', '残荷', '雁', '大雁', '燕',
+    '燕子', '蝉', '喜鹊', '乌鸦', '鹤', '白鹭', '鸥', '山', '江', '河', '湖',
+    '海', '溪', '泉', '桥', '船', '舟', '帆', '灯', '灯火', '酒', '茶', '剑',
+    '琴', '棋', '书', '画', '景',
+    '厨房', '灶', '炊烟', '烟火', '庭院', '屋', '茅屋', '门', '窗', '帘',
+)
+STOP_CHARS = set('了之的时节天气一声')
+
+
+def is_objective_query(query):
+    """查询去掉所有客观词后无残留（仅剩助词）→ 判为纯名词/时令查询。"""
+    q = (query or '').strip()
+    if not q:
+        return False
+    residue = q
+    for term in sorted(OBJECTIVE_TERMS, key=len, reverse=True):
+        residue = residue.replace(term, '|')   # 占位防回配
+    residue = ''.join(ch for ch in residue if ch not in STOP_CHARS and ch not in '|，。！？；、')
+    return residue == ''
+
+
+def title_match_ids(db_path, query, min_len=2):
+    """标题词面命中：查询词（≥2 字）原样出现在诗题中是最强意图信号
+    （如「今日立冬」→《立冬夜舟中作》）。FTS 引句通道 min_len=4 会漏掉短词，
+    且 LIKE 标题扫全表仅毫秒级。"""
+    q = (query or '').strip()
+    if len(q) < min_len:
+        return set()
+    # 滑动二字窗口：查询含「立冬」即命中《立冬夜舟中作》，无需整串出现
+    grams = sorted({q[i:i + 2] for i in range(len(q) - 1)})
+    try:
+        con = sqlite3.connect(db_path)
+        ids = set()
+        for g2 in grams:
+            safe = g2.replace('\\', '\\\\').replace('%', r'\%').replace('_', r'\_')
+            rows = con.execute(
+                "SELECT id FROM poems_zh_hans WHERE title LIKE ? ESCAPE '\\' LIMIT 20",
+                (f'%{safe}%',)).fetchall()
+            ids.update(r[0] for r in rows)
+        con.close()
+        return ids
+    except sqlite3.Error:
+        return set()
+
+
 def quote_boost_for(metas, fts_ids, boost=0.30):
     """把引句命中的 poem_id 转成 chunk 级加分阵（None 表示无命中）。
     +0.30：引用原句是极强的意图信号，需盖过题材相近诗的语义分差
@@ -278,6 +358,11 @@ def quote_boost_for(metas, fts_ids, boost=0.30):
         return None
     return np.array([boost if m["poem_id"] in fts_ids else 0.0
                      for m in metas], dtype=np.float32)
+
+
+# 剧曲残段（西厢记/窦娥冤等剧本摘出的单曲：题含“第X本/折”或“宫调/曲牌”斜杠）：
+# 语料完整保留，但检索不呈现——以“诗”的形态残缺且题不可读，会污染正常查询结果
+PLAY_TITLE_RE = re.compile(r'第[一二三四五六七八九十百零0-9]+[本折]|(正宫|仙吕|中吕|南吕|越调|双调|黄钟|大石|般涉)/')
 
 
 def semantic_top(vectors, metas, qvec, top, chunk_tiers=None, tier_weight=0.0,
@@ -291,6 +376,8 @@ def semantic_top(vectors, metas, qvec, top, chunk_tiers=None, tier_weight=0.0,
     order = np.argsort(-scores)[: top * 40]
     best, meta_by_poem = {}, {}
     for i in order:
+        if PLAY_TITLE_RE.search(metas[i]["title"]):
+            continue
         pid = metas[i]["poem_id"]
         if pid not in best or scores[i] > best[pid]:
             best[pid] = float(scores[i])
